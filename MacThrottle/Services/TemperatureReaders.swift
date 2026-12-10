@@ -1,5 +1,6 @@
 import Foundation
 import IOKit
+import IOKit.hid
 
 // MARK: - SMC Temperature Reader
 // SMC approach based on https://github.com/exelban/stats/blob/master/SMC/
@@ -55,6 +56,11 @@ struct TemperatureReading {
 }
 
 final class SMCReader {
+    private struct KeyInfo {
+        let code: FourCharCode
+        let size: IOByteCount32
+    }
+
     nonisolated(unsafe) static let shared = SMCReader()
     private static let temperatureKeyProbeRetryInterval: TimeInterval = 60
 
@@ -101,6 +107,7 @@ final class SMCReader {
     private var cachedFanCount: Int?
     private var cachedTemperatureKeys: [String]?
     private var lastTemperatureKeyProbe: Date?
+    private var cachedKeyInfo: [String: KeyInfo] = [:]
 
     private var allTemperatureKeys: [String] {
         var seenKeys = Set<String>()
@@ -235,50 +242,20 @@ final class SMCReader {
     }
 
     private func readUInt8(key: String) -> UInt8? {
-        var input = SMCKeyData()
-        var output = SMCKeyData()
-
-        input.key = FourCharCode(fromString: key)
-        input.data8 = 9 // kSMCReadKeyInfo
-
-        guard call(input: &input, output: &output) == kIOReturnSuccess else { return nil }
-
-        let dataSize = output.keyInfo.dataSize
-        guard dataSize >= 1 else { return nil }
-
-        input.keyInfo.dataSize = dataSize
-        input.data8 = 5 // kSMCReadBytes
-
-        guard call(input: &input, output: &output) == kIOReturnSuccess else { return nil }
-
-        return output.bytes.0
+        readKey(key)?.bytes.0
     }
 
     private func readFloat(key: String) -> Double? {
-        var input = SMCKeyData()
-        var output = SMCKeyData()
-
-        input.key = FourCharCode(fromString: key)
-        input.data8 = 9 // kSMCReadKeyInfo
-
-        guard call(input: &input, output: &output) == kIOReturnSuccess else { return nil }
-
-        let dataSize = output.keyInfo.dataSize
-        input.keyInfo.dataSize = dataSize
-        input.data8 = 5 // kSMCReadBytes
-
-        guard call(input: &input, output: &output) == kIOReturnSuccess else { return nil }
+        guard let (bytes, size) = readKey(key) else { return nil }
 
         // flt type (4 bytes float) - used by Apple Silicon
-        if dataSize == 4 {
-            let bitPattern = UInt32(output.bytes.0) | (UInt32(output.bytes.1) << 8) |
-                           (UInt32(output.bytes.2) << 16) | (UInt32(output.bytes.3) << 24)
-            return Double(Float(bitPattern: bitPattern))
+        if size == 4 {
+            return decodeFloat(bytes)
         }
 
         // fpe2 type (2 bytes fixed point) - used by some older keys
-        if dataSize == 2 {
-            let value = (UInt16(output.bytes.0) << 8) | UInt16(output.bytes.1)
+        if size == 2 {
+            let value = (UInt16(bytes.0) << 8) | UInt16(bytes.1)
             return Double(value) / 4.0
         }
 
@@ -286,28 +263,46 @@ final class SMCReader {
     }
 
     private func readTemperature(key: String) -> Double? {
+        guard let (bytes, _) = readKey(key, expectedSize: 4) else { return nil }
+        let value = decodeFloat(bytes)
+        return value > 20 && value < 150 ? value : nil
+    }
+
+    private func readKey(_ key: String, expectedSize: IOByteCount32? = nil) -> (bytes: SMCBytes, size: IOByteCount32)? {
+        guard let info = cachedKeyInfo[key] ?? readKeyInfo(FourCharCode(fromString: key)),
+              expectedSize == nil || info.size == expectedSize else { return nil }
+
         var input = SMCKeyData()
         var output = SMCKeyData()
-
-        input.key = FourCharCode(fromString: key)
-        input.data8 = 9 // kSMCReadKeyInfo
-
-        guard call(input: &input, output: &output) == kIOReturnSuccess else { return nil }
-
-        let dataSize = output.keyInfo.dataSize
-        guard dataSize == 4 else { return nil }
-
-        input.keyInfo.dataSize = dataSize
+        input.key = info.code
+        input.keyInfo.dataSize = info.size
         input.data8 = 5 // kSMCReadBytes
 
-        guard call(input: &input, output: &output) == kIOReturnSuccess else { return nil }
+        guard call(input: &input, output: &output) == kIOReturnSuccess, output.result == 0 else {
+            cachedKeyInfo.removeValue(forKey: key)
+            return nil
+        }
 
-        // Float format (flt) - Apple Silicon
-        let bitPattern = UInt32(output.bytes.0) | (UInt32(output.bytes.1) << 8) |
-                        (UInt32(output.bytes.2) << 16) | (UInt32(output.bytes.3) << 24)
-        let value = Double(Float(bitPattern: bitPattern))
+        // The key size stays the same on this connection. Read the value again on each poll.
+        cachedKeyInfo[key] = info
+        return (output.bytes, info.size)
+    }
 
-        return value > 20 && value < 150 ? value : nil
+    private func readKeyInfo(_ code: FourCharCode) -> KeyInfo? {
+        var input = SMCKeyData()
+        var output = SMCKeyData()
+        input.key = code
+        input.data8 = 9 // kSMCReadKeyInfo
+
+        let result = call(input: &input, output: &output)
+        let size = output.keyInfo.dataSize
+        guard result == kIOReturnSuccess, output.result == 0, (1...32).contains(size) else { return nil }
+        return KeyInfo(code: code, size: size)
+    }
+
+    private func decodeFloat(_ bytes: SMCBytes) -> Double {
+        let bitPattern = UInt32(bytes.0) | (UInt32(bytes.1) << 8) | (UInt32(bytes.2) << 16) | (UInt32(bytes.3) << 24)
+        return Double(Float(bitPattern: bitPattern))
     }
 
     private func call(input: inout SMCKeyData, output: inout SMCKeyData) -> kern_return_t {
